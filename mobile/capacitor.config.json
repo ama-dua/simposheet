@@ -1,0 +1,10 @@
+{
+  "appId": "com.simposheet.app",
+  "appName": "SimpoSheet",
+  "webDir": "www",
+  "server": {
+    "url": "https://simposheet.onrender.com",
+    "cleartext": false,
+    "allowNavigation": ["simposheet.onrender.com"]
+  }
+}

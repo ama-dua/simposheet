@@ -1,0 +1,16 @@
+{
+  "name": "simposheet-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SimpoSheet native app shell (Capacitor) for iOS and Android",
+  "scripts": {
+    "sync": "cap sync",
+    "open:ios": "cap open ios",
+    "open:android": "cap open android"
+  },
+  "dependencies": {
+    "@capacitor/cli": "^8.6.0",
+    "@capacitor/core": "^8.6.0",
+    "@capacitor/ios": "^8.6.0"
+  }
+}
