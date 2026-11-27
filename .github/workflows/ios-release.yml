@@ -1,0 +1,189 @@
+# iOS release: builds a SIGNED SimpoSheet build, archives it, and
+# uploads it to App Store Connect (TestFlight) with an App Store
+# Connect API key.
+#
+# Manual only: GitHub repo > Actions > "iOS release (TestFlight
+# upload)" > Run workflow. There is no artifact to download and
+# upload by hand afterwards: the workflow uploads the build itself,
+# and it appears in App Store Connect > TestFlight after Apple
+# finishes processing it (usually 5-30 minutes). This supersedes
+# ios-build.yml (the unsigned compile check) for real releases.
+#
+# Signing is AUTOMATIC (Xcode-managed) using the App Store Connect
+# API key, so no certificates or provisioning profiles are stored in
+# the repo. The workflow reads three repository secrets:
+#   APP_STORE_CONNECT_KEY_ID    e.g. THM7JW8FH3
+#   APP_STORE_CONNECT_ISSUER_ID the issuer UUID from App Store Connect
+#   APP_STORE_CONNECT_API_KEY   the full contents of the AuthKey .p8 file
+# The workflow fails immediately if any of them is missing.
+#
+# The runner is pinned to macos-26 on purpose: since April 2026 App
+# Store Connect only accepts uploads built with Xcode 26 / the iOS
+# 26 SDK or later, and macos-26 defaults to Xcode 26.x. Do not move
+# this to macos-15 (its default Xcode 16.4 builds get rejected at
+# upload time).
+#
+# Unlike SplitOurPlan, the native ios/ project IS committed in this
+# repo (with its app icon and splash), so there is no `cap add ios`
+# or asset-generation step: CI just installs dependencies and runs
+# `cap sync ios`, like ios-build.yml does.
+#
+# Version stamping: the committed project.pbxproj starts at
+# MARKETING_VERSION 1.0 / CURRENT_PROJECT_VERSION 1, and a step
+# below rewrites them to the release marketing version (1.0.0) and
+# the GitHub run number as the build number, so every upload has a
+# unique, increasing build number. (macOS sed needs `sed -i ''`.)
+name: iOS release (TestFlight upload)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TEAM_ID: GWAZ2C3SB6
+  MARKETING_VERSION: "1.0.0"
+
+jobs:
+  build:
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Check App Store Connect secrets are set
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          missing=""
+          for name in APP_STORE_CONNECT_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_API_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository secret $name is not set. Add it under Settings > Secrets and variables > Actions."
+              missing="yes"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            exit 1
+          fi
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Sync the web app into the iOS project
+        run: npx cap sync ios
+
+      - name: Set the release version (build = run number)
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          PBXPROJ=ios/App/App.xcodeproj/project.pbxproj
+          sed -i '' "s/MARKETING_VERSION = 1.0;/MARKETING_VERSION = ${MARKETING_VERSION};/g" "$PBXPROJ"
+          sed -i '' "s/CURRENT_PROJECT_VERSION = 1;/CURRENT_PROJECT_VERSION = ${BUILD_NUMBER};/g" "$PBXPROJ"
+          grep -q "MARKETING_VERSION = ${MARKETING_VERSION};" "$PBXPROJ" || { echo "::error::MARKETING_VERSION was not updated to ${MARKETING_VERSION} in $PBXPROJ"; exit 1; }
+          grep -q "CURRENT_PROJECT_VERSION = ${BUILD_NUMBER};" "$PBXPROJ" || { echo "::error::CURRENT_PROJECT_VERSION was not updated to ${BUILD_NUMBER} in $PBXPROJ"; exit 1; }
+          grep -q "PRODUCT_BUNDLE_IDENTIFIER = com.simposheet.app;" "$PBXPROJ" || { echo "::error::Unexpected bundle identifier in $PBXPROJ (expected com.simposheet.app)"; exit 1; }
+          grep -q "CODE_SIGN_STYLE = Automatic;" "$PBXPROJ" || { echo "::error::CODE_SIGN_STYLE is not Automatic in $PBXPROJ"; exit 1; }
+
+      - name: Write the App Store Connect API key
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          printf '%s\n' "$APP_STORE_CONNECT_API_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Archive the app (automatic signing)
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          xcodebuild archive \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/build/App.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic
+
+      - name: Export the IPA
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>destination</key>
+            <string>export</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>provisioningProfiles</key>
+            <dict/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/build/App.xcarchive" \
+            -exportPath "$RUNNER_TEMP/build/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+          ls -la "$RUNNER_TEMP/build/export"
+
+      - name: Upload to App Store Connect (TestFlight)
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          IPA_PATH=$(find "$RUNNER_TEMP/build/export" -name '*.ipa' -print -quit)
+          if [ -z "$IPA_PATH" ]; then
+            echo "::error::No .ipa was produced by the export step."
+            exit 1
+          fi
+          # altool finds the API key at ~/.appstoreconnect/private_keys/
+          # AuthKey_<key id>.p8, written by the earlier step.
+          xcrun altool --upload-package "$IPA_PATH" \
+            -t ios \
+            --apiKey "$APP_STORE_CONNECT_KEY_ID" \
+            --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+
+      - name: Keep the exported IPA as an artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simposheet-ios-ipa
+          path: ${{ runner.temp }}/build/export/*.ipa
+          if-no-files-found: warn
